@@ -1,0 +1,137 @@
+from pathlib import Path
+import argparse
+
+import numpy as np
+import pandas as pd
+from sklearn.metrics import accuracy_score, classification_report
+from xgboost import XGBClassifier
+
+
+def consecutive_days(condition: pd.Series) -> pd.Series:
+    """Return the consecutive true-day count through the previous trading day for each row."""
+    groups = (~condition).cumsum()
+    counts = condition.groupby(groups).cumsum()
+    return counts.shift(1, fill_value=0)
+
+
+def load_data(csv_path: Path) -> pd.DataFrame:
+    if not csv_path.is_file():
+        raise FileNotFoundError(f"CSV file not found: {csv_path}")
+
+    df = pd.read_csv(csv_path)
+    required = {"Date", "Open", "High", "Low", "Close", "Volume"}
+    missing = required.difference(df.columns)
+    if missing:
+        raise ValueError(f"CSV is missing required columns: {', '.join(sorted(missing))}\\nActual columns: {list(df.columns)}")
+
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    for col in ["Open", "High", "Low", "Close", "Volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = (df.dropna(subset=["Date", "Open", "High", "Low", "Close", "Volume"])
+            .sort_values("Date")
+            .drop_duplicates(subset="Date", keep="last")
+            .reset_index(drop=True))
+    if len(df) <= 25:
+        raise ValueError(f"Only {len(df)} rows remain after cleaning; at least 26 are required.")
+    return df
+
+
+def build_features(df: pd.DataFrame, horizon: int = 5) -> tuple[pd.DataFrame, list[str]]:
+    df = df.copy()
+    daily_change = df["Close"].diff()
+    up = daily_change.gt(0)
+    down = daily_change.lt(0)
+
+    df["Up_Days"] = consecutive_days(up)
+    df["Down_Days"] = consecutive_days(down)
+
+    close_change = df["Close"].pct_change()
+    df["Up_A_Lot"] = close_change.gt(0.10)
+    df["Down_A_Lot"] = close_change.lt(-0.10)
+
+    volume_change = df["Volume"].replace(0, np.nan).pct_change()
+    df["Volume_rise_a_lot"] = volume_change.gt(0.40)
+    df["Volume_fall_a_lot"] = volume_change.lt(-0.40)
+
+    past_20_max = df["Close"].shift(1).rolling(window=20, min_periods=20).max()
+    df["New20DayHigh"] = df["Close"].gt(past_20_max)
+    df["Volatility"] = (df["High"] - df["Low"]) / df["Open"].replace(0, np.nan) * 100
+
+    # Class 1 means the closing price is higher after the specified number of trading days.
+    future_close = df["Close"].shift(-horizon)
+    df["Future_Up"] = (future_close > df["Close"]).where(future_close.notna())
+
+    features = [
+        "Up_Days", "Down_Days", "Up_A_Lot", "Down_A_Lot",
+        "Volume_rise_a_lot", "Volume_fall_a_lot", "New20DayHigh", "Volatility",
+    ]
+    df = df.replace([np.inf, -np.inf], np.nan)
+    df = df.dropna(subset=features + ["Future_Up"]).copy()
+    df["Future_Up"] = df["Future_Up"].astype(int)
+    return df, features
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train an XGBoost model to predict Tesla's direction over the next 5 trading days")
+    default_path = Path(__file__).with_name("tesla_stock_data.csv")
+    parser.add_argument("csv", nargs="?", type=Path, default=default_path,
+                        help=f"Path to the CSV file (default: {default_path})")
+    parser.add_argument("--test-year", type=int, default=2024,
+                        help="Year to use as the test set (default: 2024)")
+    parser.add_argument("--horizon", type=int, default=5,
+                        help="Number of trading days ahead to predict (default: 5)")
+    args = parser.parse_args()
+    if args.horizon < 1:
+        parser.error("--horizon must be at least 1")
+
+    raw = load_data(args.csv)
+    df, feature_columns = build_features(raw, horizon=args.horizon)
+    train = df[df["Date"].dt.year < args.test_year]
+    test = df[df["Date"].dt.year == args.test_year]
+    if train.empty or test.empty:
+        years = sorted(df["Date"].dt.year.unique().tolist())
+        raise ValueError(f"The training or test set is empty. Available data years: {years}; test year: {args.test_year}.")
+    if train["Future_Up"].nunique() < 2:
+        raise ValueError("The training data contains only one target class; the classifier cannot be trained.")
+
+    model = XGBClassifier(
+        n_estimators=500,
+        max_depth=4,
+        learning_rate=0.03,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        reg_lambda=1.0,
+        objective="binary:logistic",
+        eval_metric="logloss",
+        random_state=42,
+        n_jobs=-1,
+    )
+    model.fit(train[feature_columns], train["Future_Up"])
+
+    # Locate the probability for the upward class by its label instead of assuming column order.
+    up_index = list(model.classes_).index(1)
+    up_probability = model.predict_proba(test[feature_columns])[:, up_index]
+    prediction = (up_probability >= 0.5).astype(int)
+
+    print(f"Model: XGBoost")
+    print(f"Data file: {args.csv.resolve()}")
+    print(f"Data range: {raw['Date'].min():%Y-%m-%d} to {raw['Date'].max():%Y-%m-%d}")
+    print(f"Prediction target: whether the closing price will be higher after {args.horizon} trading days")
+    print(f"Training samples: {len(train)} ({train['Date'].min():%Y-%m-%d} to {train['Date'].max():%Y-%m-%d})")
+    print(f"Test samples: {len(test)} ({test['Date'].min():%Y-%m-%d} to {test['Date'].max():%Y-%m-%d})")
+    print(f"Actual upward rate in test set: {test['Future_Up'].mean():.3f}")
+    print(f"Mean predicted upward probability: {up_probability.mean():.3f}")
+    print(f"Test accuracy: {accuracy_score(test['Future_Up'], prediction):.3f}")
+    print("\nClassification report:")
+    print(classification_report(test["Future_Up"], prediction, zero_division=0))
+
+    importance = (pd.DataFrame({"Feature": feature_columns,
+                                "Importance": model.feature_importances_})
+                  .sort_values("Importance", ascending=False))
+    print("Feature importances:")
+    print(importance.to_string(index=False))
+
+
+if __name__ == "__main__":
+    main()
