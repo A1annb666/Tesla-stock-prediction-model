@@ -1,0 +1,128 @@
+import pandas as pd
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score
+
+df = pd.read_csv('tesla_stock_data.csv')
+df["Up"] = False
+df["Up_Days"] = 0
+df["Down_Days"] = 0
+df["Up"] = df["Close"] > df["Close"].shift(1)
+df.head()
+print(df.columns)
+for i in range(1, len(df)):
+    curr = i
+    count_up = 0
+    while curr >= 0 and df.loc[curr, "Up"]:
+        curr -= 1
+        count_up += 1
+    df.loc[i, "Up_Days"] = count_up
+for i in range(1, len(df)):
+    curr = i
+    count_down = 0
+    while curr >= 0 and not df.loc[curr, "Up"]:
+        curr -= 1
+        count_down += 1
+    df.loc[i, "Down_Days"] = count_down
+df["Close_Change"] = (df["Close"] - df["Close"].shift(1)) / df["Close"].shift(1)
+df["Up_A_Lot"] = df["Close_Change"] > 0.10
+df["Down_A_Lot"] = df["Close_Change"] < -0.10
+df["Volume_Change"] = (df["Volume"] - df["Volume"].shift(1)) / df["Volume"].shift(1)
+df["Volume_rise_a_lot"] = df["Volume_Change"] > 0.4
+df["Volume_fall_a_lot"] = df["Volume_Change"] < -0.4
+df["Past20Max"] = df["Close"].shift(1).rolling(20).max()
+df["New20DayHigh"] = df["Close"] > df["Past20Max"]
+df["Volatility"] = (df["High"] - df["Low"]) * 100 / df["Open"]
+df["Date"] = pd.to_datetime(df["Date"])
+
+
+n = 5
+df["Future_Up"] = df["Close"].shift(-n) > df["Close"]
+df = df.iloc[:-n]
+
+test = df[df["Date"].dt.year == 2024].copy()
+train = df[df["Date"].dt.year < 2024].copy()
+
+
+data_Up_A_Lot = train[train["Up_A_Lot"]]
+prob_Up_A_Lot = data_Up_A_Lot["Future_Up"].mean()
+data_Down_A_Lot = train[train["Down_A_Lot"]]
+prob_Down_A_Lot = data_Down_A_Lot["Future_Up"].mean()
+data_Volume_rise_a_lot = train[train["Volume_rise_a_lot"]]
+prob_Volume_rise_a_lot = data_Volume_rise_a_lot["Future_Up"].mean()
+data_Volume_fall_a_lot = train[train["Volume_fall_a_lot"]]
+prob_Volume_fall_a_lot = data_Volume_fall_a_lot["Future_Up"].mean()
+data_New20DayHigh = train[train["New20DayHigh"]]
+prob_New20DayHigh = data_New20DayHigh["Future_Up"].mean()
+data_Volatility_0_to_2 = train[(train["Volatility"] > 0.0) &
+                               (train["Volatility"] < 2.0)]
+prob_Volatility_0_to_2 = data_Volatility_0_to_2["Future_Up"].mean()
+data_Volatility_2_to_4 = train[(train["Volatility"] > 2.0) &
+                               (train["Volatility"] < 4.0)]
+prob_Volatility_2_to_4 = data_Volatility_2_to_4["Future_Up"].mean()
+data_Volatility_4_to_6 = train[(train["Volatility"] > 4.0) &
+                               (train["Volatility"] < 6.0)]
+prob_Volatility_4_to_6 = data_Volatility_4_to_6["Future_Up"].mean()
+data_Volatility_6_to_8 = train[(train["Volatility"] > 6.0) &
+                               (train["Volatility"] < 8.0)]
+prob_Volatility_6_to_8 = data_Volatility_6_to_8["Future_Up"].mean()
+data_Volatility_8_to_10 = train[(train["Volatility"] > 8.0) &
+                                (train["Volatility"] < 10.0)]
+prob_Volatility_8_to_10 = data_Volatility_8_to_10["Future_Up"].mean()
+data_Volatility_up_to_10 = train[(train["Volatility"] > 10.0)]
+prob_Volatility_up_to_10 = data_Volatility_up_to_10["Future_Up"].mean()
+
+
+total_count = 0
+num = 0
+
+feature_columns = [
+    "Up_Days",
+    "Down_Days",
+    "Up_A_Lot",
+    "Down_A_Lot",
+    "Volume_rise_a_lot",
+    "Volume_fall_a_lot",
+    "New20DayHigh",
+    "Volatility"
+]
+
+print(train.columns.tolist())
+print(train.head())
+X_train = train[feature_columns]
+y_train = train["Future_Up"]
+
+X_test = test[feature_columns]
+y_test = test["Future_Up"]
+
+model = RandomForestClassifier(
+    n_estimators=500,
+    max_depth=8,
+    min_samples_leaf=5,
+    random_state=42
+)
+
+model.fit(X_train, y_train)
+
+feature_importances = model.feature_importances_
+
+prediction = model.predict_proba(X_test)
+print(y_test.mean())
+
+up_probability = prediction[:, 1]
+print(up_probability.mean())
+prediction = (up_probability >= 0.5).astype(int)
+
+acc = accuracy_score(y_test, prediction)
+print(acc)
+
+importance = pd.DataFrame({
+    "Feature": feature_columns,
+    "Importance": model.feature_importances_
+})
+
+importance = importance.sort_values(
+    by="Importance",
+    ascending=False
+)
+
+print(importance)
