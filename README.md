@@ -1,11 +1,8 @@
 # Tesla-stock-prediction-model
 This project analyzes Tesla stock data from 2010 to 2025 and builds machine learning models to predict whether Tesla's next trading day's closing price will rise or fall compared with the current day.
-
 Dataset
 The dataset is from Kaggle: Tesla Stock Data Analytics 2010-2025.
-
 The dataset includes:
-
 Date
 Open
 High
